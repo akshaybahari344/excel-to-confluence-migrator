@@ -1,0 +1,21 @@
+# Excel File Settings
+file:
+  excel_path: "Document 1.xlsx"
+
+# Defaults
+defaults:
+  page_owner_account_id: "712020:3f979656-4075-4dd9-af6d-037e73ecb1dd" # Akshay Bahari
+  
+# Metadata Column Keys
+metadata_column_keys:
+  page-owner: "Akshay Bahari"
+  department-owner: ""
+  audience: "KB Users"
+  information-type: "Facility"
+  last-updated-on: "Dec 18, 2026"    
+  last-reviewed-on: ""
+  review-team: ""
+  last-approved-on: ""
+  approval-team: ""
+  effective-on: ""
+  review-on: ""
