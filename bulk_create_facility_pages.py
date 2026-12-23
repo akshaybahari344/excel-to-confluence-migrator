@@ -1,261 +1,371 @@
 import html
+import os
 import re
 import time
-from datetime import datetime
+from datetime import date, datetime
+from dotenv import load_dotenv
 import openpyxl
 import pandas as pd
 import requests
 from requests.auth import HTTPBasicAuth
 import yaml
 
-# ==================== LOAD CONFIG.YAML ====================
+# ==================== 1. LOAD .ENV ====================
+load_dotenv()
+
+CONFLUENCE_BASE_URL = os.getenv("CONFLUENCE_BASE_URL", "").rstrip("/")
+EMAIL = os.getenv("EMAIL", "")
+API_TOKEN = os.getenv("API_TOKEN", "")
+
+if not all([CONFLUENCE_BASE_URL, EMAIL, API_TOKEN]):
+    raise ValueError(
+        "Missing required environment variables in .env file: "
+        "CONFLUENCE_BASE_URL, EMAIL, and API_TOKEN must all be set."
+    )
+
+# ==================== 2. LOAD CONFIG.YAML ====================
 CONFIG_FILE = "config.yaml"
 
+if not os.path.exists(CONFIG_FILE):
+    raise FileNotFoundError(f"Configuration file '{CONFIG_FILE}' not found.")
+
 with open(CONFIG_FILE, "r", encoding="utf-8") as f:
-    config = yaml.safe_load(f)
+    config = yaml.safe_load(f) or {}
 
-# File & Default values from config.yaml
-EXCEL_FILE_PATH = config["file"]["excel_path"]
-DEFAULT_OWNER_ACCOUNT_ID = config["defaults"]["page_owner_account_id"]
+confluence_cfg = config.get("confluence", {}) or {}
+SPACE_ID = str(confluence_cfg.get("space_id", ""))
+PARENT_PAGE_ID = str(confluence_cfg.get("parent_page_id", ""))
 
-# Metadata keys set from config.yaml
-METADATA_COLUMN_KEYS = set(config.get("metadata_column_keys", []))
+if not SPACE_ID or not PARENT_PAGE_ID:
+    raise ValueError("Missing 'space_id' or 'parent_page_id' under 'confluence:' in config.yaml.")
 
-# ==================== CONFLUENCE CREDENTIALS ====================
-CONFLUENCE_BASE_URL = "https://pipelinerx.atlassian.net"
-EMAIL = "akshay.bahari@centricconsulting.com"
-API_TOKEN = "ATATT3xFfGF0kXJhoa9SJ2rJ-1i6tVQmI0McMvfAGCOGfX0ksMdFUeck7n6UxI8E4afhnj4w4Expj8xVdPw1RK2hCN1Qnv2g_MjdzTe3YZKM0Q5tzZreYIks_G1E_-kf2PDc90nATXYMHJthByFrFfmuT0kq-UXC3VL8mf-q7kUjFWyjXifIO4g=C3FFCE18"  # https://id.atlassian.com/manage-profile/security/api-tokens
+file_cfg = config.get("file", {}) or {}
+EXCEL_FILE_PATH = file_cfg.get("excel_path", "")
+CONFIGURED_TITLE_COL = file_cfg.get("title_column", "")
 
-# Numeric IDs for target space and parent page
-SPACE_ID = "2803630084"          # spip dev (SD space)
-PARENT_PAGE_ID = "3214540803"    # Engineer Sandbox
-# ================================================================
+if not EXCEL_FILE_PATH or not os.path.exists(EXCEL_FILE_PATH):
+    raise FileNotFoundError(f"Excel file not found at path: '{EXCEL_FILE_PATH}'")
 
-
-def load_excel_and_unmerge(file_path):
-    """
-    Loads Excel workbook, unmerges any vertically or horizontally merged cell blocks,
-    and propagates the top-left value across all cells in that block.
-    """
-    wb = openpyxl.load_workbook(file_path, data_only=True)
-    ws = wb.active
-
-    for merged_range in list(ws.merged_cells.ranges):
-        min_col, min_row, max_col, max_row = (
-            merged_range.min_col,
-            merged_range.min_row,
-            merged_range.max_col,
-            merged_range.max_row,
-        )
-        top_left_val = ws.cell(row=min_row, column=min_col).value
-        ws.unmerge_cells(str(merged_range))
-
-        for r in range(min_row, max_row + 1):
-            for c in range(min_col, max_col + 1):
-                ws.cell(row=r, column=c, value=top_left_val)
-
-    data = list(ws.values)
-    if not data:
-        return pd.DataFrame()
-
-    # Clean headers: normalize whitespace and non-breaking spaces
-    raw_headers = data[0]
-    clean_headers = []
-    for idx, h in enumerate(raw_headers):
-        if h is not None and str(h).strip():
-            clean_headers.append(str(h).replace("\xa0", " ").strip())
-        else:
-            clean_headers.append(f"Column_{idx + 1}")
-
-    df = pd.DataFrame(data[1:], columns=clean_headers)
-    return df
-
+def clean_string(val):
+    """Replaces non-breaking spaces and strips whitespace."""
+    if pd.isna(val) or val is None:
+        return ""
+    return str(val).replace("\xa0", " ").strip()
 
 def normalize_key(key):
+    """Normalizes keys for flexible matching."""
+    return clean_string(key).lower().replace("_", "-").replace(" ", "-")
+
+raw_metadata = (
+    config.get("metadata")
+    or config.get("metadata_column_keys")
+    or config.get("meta_data")
+    or {}
+)
+
+if isinstance(raw_metadata, dict):
+    CONFIG_METADATA = raw_metadata
+elif isinstance(raw_metadata, list):
+    CONFIG_METADATA = {}
+    for item in raw_metadata:
+        if isinstance(item, dict):
+            CONFIG_METADATA.update(item)
+        elif isinstance(item, str):
+            CONFIG_METADATA[item] = ""
+else:
+    CONFIG_METADATA = {}
+
+CONFIG_PAGE_OWNER = clean_string(
+    config.get("page_owner")
+    or config.get("page-owner")
+    or config.get("default_page_owner")
+    or confluence_cfg.get("page_owner")
+    or confluence_cfg.get("page-owner")
+    or ""
+)
+
+if CONFIG_PAGE_OWNER:
+    owner_key_found = False
+    for k in CONFIG_METADATA.keys():
+        if normalize_key(k) in ("page-owner", "owner"):
+            if not clean_string(CONFIG_METADATA[k]):
+                CONFIG_METADATA[k] = CONFIG_PAGE_OWNER
+            owner_key_found = True
+            break
+    if not owner_key_found:
+        CONFIG_METADATA["page-owner"] = CONFIG_PAGE_OWNER
+
+print(f"Loaded {len(CONFIG_METADATA)} metadata fields from config.yaml: {list(CONFIG_METADATA.keys())}")
+
+# ==================== 3. CONFLUENCE API HELPER ====================
+AUTH = HTTPBasicAuth(EMAIL, API_TOKEN)
+HEADERS = {
+    "Accept": "application/json",
+    "Content-Type": "application/json"
+}
+
+USER_ACCOUNT_ID_CACHE = {}
+
+def resolve_user_account_id(user_identifier):
     """
-    Normalizes any column header variation like:
-    'Page Owner', 'page_owner', or 'Page-Owner ' -> 'page-owner'
+    Resolves an account ID, 'auto'/'me', display name, or email to an Atlassian Account ID.
     """
-    return str(key).replace("\xa0", " ").strip().lower().replace("_", "-").replace(" ", "-")
+    user_str = clean_string(user_identifier).lstrip("@").strip()
+    if not user_str:
+        return ""
 
+    if user_str in USER_ACCOUNT_ID_CACHE:
+        return USER_ACCOUNT_ID_CACHE[user_str]
 
-def resolve_page_owner(val):
+    # 1. Direct Atlassian Account ID format (e.g. 712020:3f979656-...)
+    is_account_id = (" " not in user_str) and ("@" not in user_str) and (":" in user_str or len(user_str) >= 24)
+    if is_account_id:
+        USER_ACCOUNT_ID_CACHE[user_str] = user_str
+        return user_str
+
+    # 2. 'auto', 'me', 'current', or matching the authenticated email -> fetch current user
+    if user_str.lower() in ("auto", "me", "current", "self") or user_str.lower() == EMAIL.lower():
+        try:
+            curr_url = f"{CONFLUENCE_BASE_URL}/wiki/rest/api/user/current"
+            res = requests.get(curr_url, auth=AUTH, headers=HEADERS, timeout=10)
+            if res.status_code == 200:
+                acc_id = res.json().get("accountId")
+                if acc_id:
+                    print(f"Resolved current user '{user_str}' to Account ID: {acc_id}")
+                    USER_ACCOUNT_ID_CACHE[user_str] = acc_id
+                    return acc_id
+        except Exception as e:
+            print(f"Notice: Current user lookup issue: {e}")
+
+    # 3. Confluence Cloud CQL User Search endpoint
+    try:
+        search_url = f"{CONFLUENCE_BASE_URL}/wiki/rest/api/search/user"
+        cql_query = f'user.fullname ~ "{user_str}"'
+        res = requests.get(search_url, params={"cql": cql_query}, auth=AUTH, headers=HEADERS, timeout=10)
+        if res.status_code == 200:
+            data = res.json()
+            results = data.get("results", [])
+            for item in results:
+                user_obj = item.get("user", item) if isinstance(item, dict) else {}
+                acc_id = user_obj.get("accountId")
+                display_name = user_obj.get("displayName", user_str)
+                if acc_id:
+                    print(f"Resolved page-owner '{user_str}' to Account ID: {acc_id} ({display_name})")
+                    USER_ACCOUNT_ID_CACHE[user_str] = acc_id
+                    return acc_id
+    except Exception as e:
+        print(f"Notice: Confluence user search for '{user_str}' encountered an issue: {e}")
+
+    # 4. Atlassian site-wide user search fallback
+    try:
+        site_base = CONFLUENCE_BASE_URL.replace("/wiki", "")
+        jira_search_url = f"{site_base}/rest/api/3/user/search"
+        res = requests.get(jira_search_url, params={"query": user_str}, auth=AUTH, headers=HEADERS, timeout=10)
+        if res.status_code == 200:
+            users = res.json()
+            if isinstance(users, list) and users:
+                acc_id = users[0].get("accountId")
+                if acc_id:
+                    print(f"Resolved page-owner '{user_str}' via site user search to: {acc_id}")
+                    USER_ACCOUNT_ID_CACHE[user_str] = acc_id
+                    return acc_id
+    except Exception as e:
+        pass
+
+    # Fallback to original string if unresolvable
+    USER_ACCOUNT_ID_CACHE[user_str] = user_str
+    return user_str
+
+def format_cell_value(val):
+    """Formats values into clean strings, handling dates and nulls."""
+    if pd.isna(val) or val is None:
+        return ""
+    if isinstance(val, (datetime, date)):
+        return val.strftime("%Y-%m-%d")
+    return clean_string(val)
+
+def build_page_properties_macro(metadata_dict):
     """
-    Validates if val is an Atlassian Account ID (e.g. 712020:...).
-    Otherwise falls back to DEFAULT_OWNER_ACCOUNT_ID from config.
+    Builds the Confluence Page Properties macro table (storage format).
     """
-    if val and re.match(r"^[0-9a-zA-Z:\-]+$", str(val).strip()) and ":" in str(val):
-        return str(val).strip()
-    return DEFAULT_OWNER_ACCOUNT_ID
+    if not metadata_dict:
+        return ""
 
+    rows_html = []
+    today_str = datetime.today().strftime("%Y-%m-%d")
 
-def build_dynamic_storage_xml(row, columns):
+    for raw_key, raw_val in metadata_dict.items():
+        key_label = clean_string(raw_key)
+        norm_key = normalize_key(raw_key)
+        val = clean_string(raw_val)
+
+        # Dynamic date resolution only for date fields
+        if any(w in norm_key for w in ("date", "updated", "reviewed", "approved", "effective")):
+            if val.lower() in ("auto", "today"):
+                val = today_str
+
+        # Render Page Owner (matches LMNOP storage format)
+        if norm_key in ("page-owner", "owner"):
+            resolved_id = resolve_user_account_id(val) if val else resolve_user_account_id("auto")
+            if resolved_id and " " not in resolved_id and "@" not in resolved_id:
+                val_html = f'<ac:link><ri:user ri:account-id="{html.escape(resolved_id)}" /></ac:link>'
+            elif val:
+                val_html = html.escape(val)
+            else:
+                val_html = ""
+        elif re.match(r"^\d{4}-\d{2}-\d{2}$", val):
+            val_html = f'<time datetime="{html.escape(val)}" />'
+        elif val:
+            val_html = html.escape(val)
+        else:
+            val_html = ""
+
+        td_html = f"<p>{val_html}</p>" if val_html else "<p />"
+        th_html = f"<p><strong>{html.escape(key_label)}</strong></p>"
+
+        rows_html.append(f"<tr><th>{th_html}</th><td>{td_html}</td></tr>")
+
+    table_body = "".join(rows_html)
+    return (
+        '<ac:structured-macro ac:name="details" ac:schema-version="1">'
+        '<ac:rich-text-body>'
+        f"<table><tbody>{table_body}</tbody></table>"
+        "</ac:rich-text-body>"
+        "</ac:structured-macro>"
+    )
+
+def build_facility_data_table(row_data):
     """
-    Dynamically builds Confluence Storage Format XHTML:
-    1. Page Properties macro populated from config metadata keys or empty strings.
-    2. Dynamically transposed table containing all non-metadata data columns.
+    Builds the 2-column Name/Value facility data table.
     """
-    row_dict = {col: row[col] for col in columns}
-    normalized_dict = {
-        normalize_key(k): ("" if pd.isna(v) else str(v).strip())
-        for k, v in row_dict.items()
-    }
-
-    # --- 1. METADATA PROPERTIES BLOCK ---
-    owner_id = resolve_page_owner(normalized_dict.get("page-owner", ""))
-    dept_owner = html.escape(normalized_dict.get("department-owner", ""))
-    audience = html.escape(normalized_dict.get("audience", ""))
-    info_type = html.escape(normalized_dict.get("information-type", ""))
-
-    raw_date = normalized_dict.get("last-updated-on", "")
-    if not raw_date:
-        last_updated = datetime.now().strftime("%Y-%m-%d")
-    else:
-        last_updated = html.escape(raw_date)
-
-    last_reviewed = html.escape(normalized_dict.get("last-reviewed-on", ""))
-    review_team = html.escape(normalized_dict.get("review-team", ""))
-    last_approved = html.escape(normalized_dict.get("last-approved-on", ""))
-    approval_team = html.escape(normalized_dict.get("approval-team", ""))
-    effective_on = html.escape(normalized_dict.get("effective-on", ""))
-    review_on = html.escape(normalized_dict.get("review-on", ""))
-
-    metadata_macro = f"""
-    <p>
-    <ac:structured-macro ac:name="details">
-      <ac:rich-text-body>
-        <table>
-          <tbody>
-            <tr><th><strong>page-owner</strong></th><td><ac:link><ri:user ri:account-id="{owner_id}" /></ac:link></td></tr>
-            <tr><th><strong>department-owner</strong></th><td>{dept_owner}</td></tr>
-            <tr><th><strong>audience</strong></th><td>{audience}</td></tr>
-            <tr><th><strong>information-type</strong></th><td>{info_type}</td></tr>
-            <tr><th><strong>last-updated-on</strong></th><td><time datetime="{last_updated}" /></td></tr>
-            <tr><th><strong>last-reviewed-on</strong></th><td>{last_reviewed}</td></tr>
-            <tr><th><strong>review-team</strong></th><td>{review_team}</td></tr>
-            <tr><th><strong>last-approved-on</strong></th><td>{last_approved}</td></tr>
-            <tr><th><strong>approval-team</strong></th><td>{approval_team}</td></tr>
-            <tr><th><strong>effective-on</strong></th><td>{effective_on}</td></tr>
-            <tr><th><strong>review-on</strong></th><td>{review_on}</td></tr>
-          </tbody>
-        </table>
-      </ac:rich-text-body>
-    </ac:structured-macro>
-    </p>
-    """
-
-    # --- 2. DYNAMIC TRANSPOSED TABLE ---
-    # Iterates through every column; excludes those listed in METADATA_COLUMN_KEYS
-    table_rows_html = []
-    for col_name in columns:
-        if normalize_key(col_name) in METADATA_COLUMN_KEYS:
-            continue
-
-        raw_val = row_dict.get(col_name)
-        val_str = "" if (pd.isna(raw_val) or raw_val is None) else str(raw_val).strip()
-
-        escaped_label = html.escape(str(col_name))
-        escaped_val = html.escape(val_str)
-
-        table_rows_html.append(
-            f"<tr><td><strong>{escaped_label}</strong></td><td>{escaped_val}</td></tr>"
+    rows_html = []
+    for col_name, val in row_data.items():
+        display_col = clean_string(col_name)
+        display_val = format_cell_value(val)
+        rows_html.append(
+            f"<tr><td><p>{html.escape(display_col)}</p></td><td><p>{html.escape(display_val)}</p></td></tr>"
         )
 
-    details_table = f"""
-    <h2>Account details</h2>
-    <table>
-      <tbody>
-        <tr>
-          <th><strong>Name</strong></th>
-          <th><strong>Value</strong></th>
-        </tr>
-        {"".join(table_rows_html)}
-      </tbody>
-    </table>
+    table_rows = "".join(rows_html)
+    return (
+        "<table>"
+        "<thead>"
+        "<tr><th><p><strong>Name</strong></p></th><th><p><strong>Value</strong></p></th></tr>"
+        "</thead>"
+        f"<tbody>{table_rows}</tbody>"
+        "</table>"
+    )
+
+def build_page_body_storage(metadata_dict, row_data):
     """
-
-    return metadata_macro + details_table
-
-
-def determine_page_title(row, columns):
+    Combines the Page Properties macro and the facility details table.
     """
-    Finds the title for the page:
-    1. Checks standard name/title column keywords.
-    2. Defaults to the first column in the Excel file.
+    parts = []
+    if metadata_dict:
+        parts.append(build_page_properties_macro(metadata_dict))
+    if row_data:
+        parts.append(build_facility_data_table(row_data))
+    return "".join(parts)
+
+def create_confluence_page(title, body_storage):
     """
-    preferred_title_names = ["facility name", "facility", "account name", "name", "title", "site name"]
-
-    col_map = {str(c).strip().lower(): c for c in columns}
-    for preferred in preferred_title_names:
-        if preferred in col_map:
-            val = row.get(col_map[preferred])
-            if pd.notna(val) and str(val).strip():
-                return str(val).strip()
-
-    # Fallback to first column
-    first_col = columns[0]
-    first_val = row.get(first_col)
-    if pd.notna(first_val) and str(first_val).strip():
-        return str(first_val).strip()
-
-    return None
-
-
-def create_page(title, body_xml):
-    """Calls Confluence REST API v2 POST /wiki/api/v2/pages"""
+    Creates a new page under PARENT_PAGE_ID using the Confluence Cloud REST API v2.
+    """
     url = f"{CONFLUENCE_BASE_URL}/wiki/api/v2/pages"
     payload = {
         "spaceId": SPACE_ID,
-        "parentId": PARENT_PAGE_ID,
         "status": "current",
         "title": title,
+        "parentId": PARENT_PAGE_ID,
         "body": {
             "representation": "storage",
-            "value": body_xml,
-        },
+            "value": body_storage
+        }
     }
 
-    return requests.post(
-        url,
-        json=payload,
-        auth=HTTPBasicAuth(EMAIL, API_TOKEN),
-        headers={"Accept": "application/json", "Content-Type": "application/json"},
-    )
+    response = requests.post(url, json=payload, auth=AUTH, headers=HEADERS)
 
+    if response.status_code in (200, 201):
+        page_data = response.json()
+        return True, page_data.get("id"), None
+    elif response.status_code == 400 and "already exists" in response.text.lower():
+        return False, None, "Page with this title already exists"
+    else:
+        return False, None, f"HTTP {response.status_code}: {response.text}"
 
+# ==================== 4. MAIN PROCESSING LOGIC ====================
 def main():
-    print(f"Loading configuration from {CONFIG_FILE}...")
-    print(f"Reading Excel file: {EXCEL_FILE_PATH}...")
-    df = load_excel_and_unmerge(EXCEL_FILE_PATH)
+    print(f"Reading Excel file: {EXCEL_FILE_PATH}")
+    df = pd.read_excel(EXCEL_FILE_PATH)
 
     if df.empty:
-        print("Error: No data found in the Excel workbook.")
+        print("Excel file is empty. No pages to create.")
         return
 
-    columns = list(df.columns)
-    print(f"Detected {len(columns)} dynamic columns: {columns}")
-    print(f"Total records to process: {len(df)}\n")
+    print(f"Found {len(df)} rows in Excel sheet.")
+
+    title_col = None
+    if CONFIGURED_TITLE_COL:
+        for col in df.columns:
+            if normalize_key(col) == normalize_key(CONFIGURED_TITLE_COL):
+                title_col = col
+                break
+
+    if not title_col:
+        for col in df.columns:
+            norm = normalize_key(col)
+            if norm in ("facility-name", "facility", "facilityname", "page-title", "title", "account-name"):
+                title_col = col
+                break
+
+    if not title_col:
+        title_col = df.columns[0]
+        print(f"Notice: Auto-identifying title column failed. Using first column: '{title_col}'")
+    else:
+        print(f"Using '{title_col}' as page title column.")
+
+    created_count = 0
+    skipped_count = 0
+    error_count = 0
 
     for idx, row in df.iterrows():
-        title = determine_page_title(row, columns)
-        if not title:
-            print(f"Skipping row {idx + 1}: Could not determine a page title.")
+        raw_title = clean_string(row[title_col])
+        if not raw_title:
+            print(f"Row {idx + 2}: Skipping (empty title).")
+            skipped_count += 1
             continue
 
-        print(f"[{idx + 1}/{len(df)}] Creating page: '{title}'...")
-        body_xml = build_dynamic_storage_xml(row, columns)
-        response = create_page(title, body_xml)
+        metadata_dict = dict(CONFIG_METADATA)
 
-        if response.status_code in [200, 201]:
-            page_id = response.json().get("id")
-            print(f"  -> SUCCESS: Created page ID {page_id}")
-        elif response.status_code == 400 and "title already exists" in response.text.lower():
-            print(f"  -> SKIPPED: Page '{title}' already exists in this space.")
+        excel_col_map = {normalize_key(c): c for c in df.columns}
+        for meta_k in metadata_dict.keys():
+            norm_k = normalize_key(meta_k)
+            if norm_k not in ("page-owner", "owner") and norm_k in excel_col_map:
+                excel_val = format_cell_value(row[excel_col_map[norm_k]])
+                if excel_val:
+                    metadata_dict[meta_k] = excel_val
+
+        row_data = {col: row[col] for col in df.columns}
+        body_storage = build_page_body_storage(metadata_dict, row_data)
+
+        print(f"[{idx + 1}/{len(df)}] Creating: '{raw_title}'... ", end="", flush=True)
+        success, page_id, err_msg = create_confluence_page(raw_title, body_storage)
+
+        if success:
+            print(f"SUCCESS (Page ID: {page_id})")
+            created_count += 1
         else:
-            print(f"  -> FAILED ({response.status_code}): {response.text}")
+            print(f"FAILED: {err_msg}")
+            if "already exists" in (err_msg or ""):
+                skipped_count += 1
+            else:
+                error_count += 1
 
-        time.sleep(0.5)
+        time.sleep(0.3)
 
+    print("\n" + "=" * 40)
+    print(f"Summary: {created_count} created, {skipped_count} skipped, {error_count} failed.")
+    print("=" * 40)
 
 if __name__ == "__main__":
     main()
